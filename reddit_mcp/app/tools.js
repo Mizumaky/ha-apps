@@ -5,8 +5,14 @@ import { z } from "zod";
 import { arcticGet, parseWhen, UpstreamError } from "./arctic.js";
 
 const FRESH_WINDOW_S = 36 * 3600; // engagement numbers are placeholders before this
-const SCAN_PAGES = 10;            // local-filter fallback: up to 10 x 100 posts
 const POST_BODY_CHARS = 6000;     // get_thread post body cap
+
+// Window walking (see walkWindows). The archive times out on open-ended or long date
+// ranges but answers closed one-month windows, so every listing is asked in those.
+const WINDOW_S = 30 * 86400;      // size of one closed window
+const MIN_WINDOW_S = 2 * 86400;   // a window that still times out at this size is skipped
+const DEFAULT_REACH = "3y";       // how far back a search goes when `after` is not set
+const TIME_BUDGET_MS = Number(process.env.TIME_BUDGET_MS) || 35_000; // then stop and hand back a cursor
 
 const POST_FIELDS = "id,subreddit,title,author,created_utc,score,num_comments,url,link_flair_text,over_18";
 const COMMENT_FIELDS = "id,link_id,parent_id,subreddit,author,created_utc,score,body";
@@ -49,14 +55,6 @@ function renderPostList(posts, excerptChars) {
   }).join("\n\n");
 }
 
-function pagingHint(items, sort) {
-  if (!items.length) return "";
-  const last = items[items.length - 1].created_utc;
-  return sort === "asc"
-    ? `For later results, call again with after=${last}.`
-    : `For older results, call again with before=${last}.`;
-}
-
 function ok(text) { return { content: [{ type: "text", text }] }; }
 function fail(e) {
   const msg = e instanceof UpstreamError ? e.message : `Unexpected error: ${e?.message || e}`;
@@ -64,74 +62,202 @@ function fail(e) {
 }
 const guarded = (fn) => async (args) => { try { return await fn(args); } catch (e) { return fail(e); } };
 
-// ---------- search_posts with local-filter fallback ----------
+// ---------- window walking (shared by search_posts and get_comments) ----------
 
-async function scanAndFilter({ subreddit, author, query, after, before, limit, sort }) {
-  // Page through posts without `query` (fast and reliable upstream), match locally.
-  // Same semantics as upstream: case-insensitive substring over title + selftext.
-  const needle = query.toLowerCase();
-  const matches = [];
-  let scanned = 0, exhausted = false, cursorAfter = after, cursorBefore = before;
-  let first = null, lastSeen = null;
-  for (let page = 0; page < SCAN_PAGES && matches.length < limit; page++) {
-    const data = await arcticGet("/posts/search", {
-      subreddit, author, after: cursorAfter, before: cursorBefore, limit: 100, sort,
-      fields: POST_FIELDS + ",selftext",
-    });
-    if (!data.length) { exhausted = true; break; }
-    for (const p of data) {
-      scanned++;
-      first ??= p.created_utc;
-      lastSeen = p.created_utc;
-      if ((String(p.title ?? "") + "\n" + String(p.selftext ?? "")).toLowerCase().includes(needle)) {
-        matches.push(p);
-        if (matches.length >= limit) break;
+const isTimeout = (e) => e instanceof UpstreamError && e.kind === "search_timeout";
+
+/**
+ * Resolve the date range a listing covers. Without `after` it reaches back DEFAULT_REACH.
+ * Returns epoch seconds { lo, hi, defaulted }.
+ */
+function resolveRange(afterIn, beforeIn) {
+  const hi = parseWhen(beforeIn) ?? Math.floor(Date.now() / 1000);
+  const given = parseWhen(afterIn);
+  const lo = given ?? parseWhen(DEFAULT_REACH);
+  if (lo >= hi) throw new UpstreamError("bad_request", "`after` must be earlier than `before`.");
+  return { lo, hi, defaulted: given === undefined };
+}
+
+/**
+ * Walk [lo, hi] in closed windows, newest first (desc) or oldest first (asc), until
+ * `limit` items are found, the range is done, or the time budget runs out.
+ *
+ * fetchWindow(w, need, deadline) asks one window and returns
+ *   { items, scanned?, localScan?, queryFailed?, remaining?: [lo, hi], outOfTime? }
+ * where `remaining` is the part of the window it could not cover because the archive
+ * timed out (or the deadline hit, with outOfTime). The walker splits a timed-out
+ * remainder in half and retries; below MIN_WINDOW_S it records it as skipped.
+ */
+async function walkWindows({ lo, hi, sort, limit, fetchWindow }) {
+  const deadline = Date.now() + TIME_BUDGET_MS;
+  const desc = sort !== "asc";
+  const queue = [];
+  if (desc) for (let h = hi; h > lo; h -= WINDOW_S) queue.push({ lo: Math.max(lo, h - WINDOW_S), hi: h });
+  else for (let l = lo; l < hi; l += WINDOW_S) queue.push({ lo: l, hi: Math.min(hi, l + WINDOW_S) });
+
+  const items = [], seen = new Set(), skipped = [];
+  const st = { windows: 0, localScans: 0, scanned: 0, queryFails: 0, querySuccesses: 0 };
+  let frontier = desc ? hi : lo; // everything between the start edge and here is covered
+  let stopped = null;            // "limit" | "time" | null (range finished)
+
+  while (queue.length) {
+    if (items.length >= limit) { stopped = "limit"; break; }
+    if (Date.now() > deadline) { stopped = "time"; break; }
+    const w = queue.shift();
+    // If the text query keeps timing out with no success, stop trying it: it costs a
+    // request per window and the local scan finds the same posts.
+    const skipQuery = w.noQuery || (st.queryFails >= 2 && st.querySuccesses === 0);
+    const r = await fetchWindow({ ...w, skipQuery }, limit - items.length, deadline);
+    st.windows++;
+    if (r.localScan) st.localScans++;
+    if (r.queryFailed) st.queryFails++;
+    else if (r.queryTried) st.querySuccesses++;
+    st.scanned += r.scanned ?? 0;
+    for (const it of r.items) if (!seen.has(it.id)) { seen.add(it.id); items.push(it); }
+
+    if (items.length >= limit) {
+      frontier = items[items.length - 1].created_utc;
+      stopped = "limit";
+      break;
+    }
+    if (!r.remaining) { frontier = desc ? w.lo : w.hi; continue; }
+
+    const [rLo, rHi] = r.remaining;
+    frontier = desc ? rHi : rLo; // covered up to the start of the remainder
+    if (r.outOfTime) { stopped = "time"; break; }
+    if (rHi - rLo > MIN_WINDOW_S) {
+      const mid = Math.floor((rLo + rHi) / 2);
+      const halves = [{ lo: rLo, hi: mid, noQuery: true }, { lo: mid, hi: rHi, noQuery: true }];
+      queue.unshift(...(desc ? halves.reverse() : halves));
+    } else {
+      skipped.push([rLo, rHi]);
+      frontier = desc ? rLo : rHi;
+    }
+  }
+  if (!queue.length && !stopped) frontier = desc ? lo : hi;
+  return { items: items.slice(0, limit), frontier, stopped, skipped, ...st };
+}
+
+/** One line describing what a walk covered and how to continue. */
+function coverageNote(range, sort, walk, noun) {
+  const desc = sort !== "asc";
+  const from = desc ? walk.frontier : range.lo, to = desc ? range.hi : walk.frontier;
+  const parts = [`Searched ${day(from)} to ${day(to)}${range.defaulted && (!walk.stopped || !desc) ? ` (default reach: last ${DEFAULT_REACH.replace("y", " years")}; set \`after\` to go further back)` : ""}.`];
+  if (walk.localScans) {
+    parts.push(`The archive's text search timed out in ${walk.localScans} of ${walk.windows} windows, so those were read post by post (${walk.scanned} posts) and matched here.`);
+  }
+  if (walk.skipped.length) {
+    const list = walk.skipped.map(([a, b]) => `${day(a)}–${day(b)}`).join(", ");
+    parts.push(`Not searched because the archive timed out even on small windows: ${list}.`);
+  }
+  if (walk.stopped) {
+    const why = walk.stopped === "time" ? "Stopped early to stay within the time budget." : `Stopped at ${walk.items.length} ${noun}.`;
+    const cursor = desc ? `before=${walk.frontier}` : `after=${walk.frontier}`;
+    const rest = desc ? `older ${noun}` : `later ${noun}`;
+    parts.push(`${why} For ${rest}, call again with the same arguments and ${cursor}.`);
+  } else {
+    parts.push(walk.skipped.length ? "Apart from those, that covers the whole range." : "That covers the whole range.");
+  }
+  return parts.join(" ");
+}
+
+// ---------- search_posts ----------
+
+function postsFetcher({ subreddit, author, query, sort, fields }) {
+  const scanFields = POST_FIELDS + ",selftext";
+  const needle = query?.toLowerCase();
+  const matches = (p) => (String(p.title ?? "") + "\n" + String(p.selftext ?? "")).toLowerCase().includes(needle);
+
+  return async (w, need, deadline) => {
+    const base = { subreddit, author, sort };
+
+    if (!query) {
+      try {
+        return { items: await arcticGet("/posts/search", { ...base, after: w.lo, before: w.hi, limit: need, fields }, { retryOn422: 0 }) };
+      } catch (e) {
+        if (isTimeout(e)) return { items: [], remaining: [w.lo, w.hi] };
+        throw e;
       }
     }
-    if (data.length < 100) { exhausted = true; break; }
-    if (sort === "asc") cursorAfter = data[data.length - 1].created_utc;
-    else cursorBefore = data[data.length - 1].created_utc;
-  }
-  return { matches, scanned, exhausted, first, lastSeen };
+
+    let queryFailed = false;
+    if (!w.skipQuery) {
+      try {
+        const items = await arcticGet("/posts/search",
+          { ...base, query, after: w.lo, before: w.hi, limit: need, fields }, { retryOn422: 0 });
+        return { items, queryTried: true };
+      } catch (e) {
+        if (!isTimeout(e)) throw e;
+        queryFailed = true;
+      }
+    }
+
+    // Text search timed out (or was skipped): read the window's posts and match here.
+    const found = [];
+    let cLo = w.lo, cHi = w.hi, scanned = 0;
+    for (;;) {
+      if (Date.now() > deadline) return { items: found, scanned, localScan: true, queryFailed, remaining: [cLo, cHi], outOfTime: true };
+      let page;
+      try {
+        page = await arcticGet("/posts/search",
+          { ...base, after: cLo, before: cHi, limit: 100, fields: scanFields }, { retryOn422: 0 });
+      } catch (e) {
+        if (isTimeout(e)) return { items: found, scanned, localScan: true, queryFailed, remaining: [cLo, cHi] };
+        throw e;
+      }
+      for (const p of page) {
+        scanned++;
+        if (matches(p)) {
+          found.push(p);
+          if (found.length >= need) return { items: found, scanned, localScan: true, queryFailed };
+        }
+      }
+      if (page.length < 100) return { items: found, scanned, localScan: true, queryFailed };
+      const last = page[page.length - 1].created_utc;
+      if (sort === "asc") cLo = last; else cHi = last;
+    }
+  };
 }
 
 async function searchPosts(a) {
   if (!a.subreddit && !a.author) throw new UpstreamError("bad_request", "Set `subreddit` or `author`.");
   const subreddit = a.subreddit?.replace(/^\/?r\//i, "");
   const author = a.author?.replace(/^\/?u\//i, "");
-  const after = parseWhen(a.after), before = parseWhen(a.before);
+  const range = resolveRange(a.after, a.before);
   const limit = a.limit ?? 25, sort = a.sort ?? "desc", excerpt = a.excerpt_chars ?? 500;
   const fields = POST_FIELDS + (excerpt > 0 ? ",selftext" : "");
 
-  if (!a.query) {
-    const posts = await arcticGet("/posts/search", { subreddit, author, after, before, limit, sort, fields });
-    if (!posts.length) return ok("No posts found for these filters.");
-    return ok(`${renderPostList(posts, excerpt)}\n\n--- ${posts.length} post(s). ${pagingHint(posts, sort)} ---`);
+  const walk = await walkWindows({
+    lo: range.lo, hi: range.hi, sort, limit,
+    fetchWindow: postsFetcher({ subreddit, author, query: a.query, sort, fields }),
+  });
+  const note = coverageNote(range, sort, walk, "posts");
+  if (!walk.items.length) {
+    return ok(`${a.query ? `No posts contain "${a.query}"` : "No posts found"} for these filters.\n\n--- ${note} ---`);
   }
-
-  try {
-    const posts = await arcticGet("/posts/search",
-      { subreddit, author, query: a.query, after, before, limit, sort, fields }, { retryOn422: 0 });
-    if (!posts.length) return ok(`No posts contain "${a.query}" for these filters.`);
-    return ok(`${renderPostList(posts, excerpt)}\n\n--- ${posts.length} post(s) containing "${a.query}". ${pagingHint(posts, sort)} ---`);
-  } catch (e) {
-    if (!(e instanceof UpstreamError) || e.kind !== "search_timeout") throw e;
-  }
-
-  // Upstream text search gave up: scan and match here instead.
-  const r = await scanAndFilter({ subreddit, author, query: a.query, after, before, limit, sort });
-  const range = r.scanned ? `${day(Math.min(r.first, r.lastSeen))} to ${day(Math.max(r.first, r.lastSeen))}` : "nothing";
-  let note = `Arctic Shift's own text search gave up, so this tool scanned ${r.scanned} post(s) (${range}) and matched "${a.query}" itself.`;
-  if (r.exhausted && r.matches.length < limit) note += " That covers every archived post for these filters.";
-  else if (r.lastSeen) note += ` Not scanned: posts ${sort === "asc" ? "after" : "before"} that range. Continue with ${sort === "asc" ? "after" : "before"}=${r.lastSeen}.`;
-  if (!r.matches.length) return ok(`No posts contain "${a.query}".\n\n--- ${note} ---`);
-  return ok(`${renderPostList(r.matches, excerpt)}\n\n--- ${r.matches.length} post(s). ${note} ---`);
+  const what = a.query ? ` containing "${a.query}"` : "";
+  return ok(`${renderPostList(walk.items, excerpt)}\n\n--- ${walk.items.length} post(s)${what}. ${note} ---`);
 }
 
 // ---------- get_thread ----------
 
+/**
+ * Accept a bare id, a t3_ id, or a Reddit link (reddit.com/.../comments/<id>/..., redd.it/<id>),
+ * so links found by web search can be passed straight in.
+ */
+function postIdFrom(input) {
+  const s = String(input).trim();
+  const m = s.match(/\/comments\/([a-z0-9]+)/i) || s.match(/redd\.it\/([a-z0-9]+)/i);
+  if (m) return m[1];
+  if (/^https?:\/\//i.test(s) || s.includes("/")) {
+    throw new UpstreamError("bad_request",
+      `No post id in "${s}". Pass a link containing /comments/<id>/ (share links like /s/... can't be resolved here).`);
+  }
+  return stripPrefix(s);
+}
+
 async function getThread(a) {
-  const id = stripPrefix(a.post_id);
+  const id = postIdFrom(a.post_id);
   const maxComments = a.max_comments ?? 60, maxChars = a.max_chars ?? 12000, sort = a.sort ?? "asc";
   const posts = await arcticGet("/posts/ids", { ids: id, fields: POST_FIELDS + ",selftext" });
   if (!posts.length) return ok(`No post with id ${id} in the archive.`);
@@ -181,16 +307,29 @@ async function getThread(a) {
 async function getComments(a) {
   if (!a.subreddit && !a.author) throw new UpstreamError("bad_request", "Set `subreddit` or `author`.");
   const limit = a.limit ?? 25, sort = a.sort ?? "desc", excerpt = a.excerpt_chars ?? 600;
-  const comments = await arcticGet("/comments/search", {
+  const base = {
     subreddit: a.subreddit?.replace(/^\/?r\//i, ""), author: a.author?.replace(/^\/?u\//i, ""),
-    after: parseWhen(a.after), before: parseWhen(a.before), limit, sort, fields: COMMENT_FIELDS,
+    sort, fields: COMMENT_FIELDS,
+  };
+  const range = resolveRange(a.after, a.before);
+  const walk = await walkWindows({
+    lo: range.lo, hi: range.hi, sort, limit,
+    fetchWindow: async (w, need) => {
+      try {
+        return { items: await arcticGet("/comments/search", { ...base, after: w.lo, before: w.hi, limit: need }, { retryOn422: 0 }) };
+      } catch (e) {
+        if (isTimeout(e)) return { items: [], remaining: [w.lo, w.hi] };
+        throw e;
+      }
+    },
   });
-  if (!comments.length) return ok("No comments found for these filters.");
-  const text = comments.map((c) => {
+  const note = coverageNote(range, sort, walk, "comments");
+  if (!walk.items.length) return ok(`No comments found for these filters.\n\n--- ${note} ---`);
+  const text = walk.items.map((c) => {
     const kind = String(c.parent_id).startsWith("t3_") ? "top-level" : "reply";
     return `[${c.id}] r/${c.subreddit} | ${day(c.created_utc)} | score ${c.score} | u/${c.author} | on post ${stripPrefix(c.link_id)} (${kind})\n${clip(c.body, excerpt)}`;
   }).join("\n\n");
-  return ok(`${text}\n\n--- ${comments.length} comment(s). ${pagingHint(comments, sort)} ---`);
+  return ok(`${text}\n\n--- ${walk.items.length} comment(s). ${note} ---`);
 }
 
 // ---------- find_subreddits ----------
@@ -236,8 +375,13 @@ export function registerTools(server) {
       "('k8s' and 'kubernetes' are different searches). Run several narrow searches rather than one broad one.\n" +
       "- `query` requires `subreddit` or `author`; there is no archive-wide text search.\n" +
       "- Post bodies come back as excerpts. Use get_thread on an interesting id for the full text and discussion.\n" +
-      "- When the archive's own text search gives up, this tool scans up to 1000 posts itself and says exactly which " +
-      "date range it covered; continue with the before/after value it gives.\n" +
+      "- Without `after`, a search reaches back 3 years. The tool walks the range in month-sized windows by itself " +
+      "(the archive times out on long ranges), so do not narrow dates just to avoid timeouts. Where the archive's text " +
+      "search times out, the tool reads that window post by post and matches locally.\n" +
+      "- Every result ends with the date range actually searched. If it stopped early (time budget or `limit`), it gives " +
+      "a before/after value to continue from.\n" +
+      "- For finding discussions across ALL of Reddit or ranked by relevance, use web search (site:reddit.com) instead " +
+      "and pass the resulting links to get_thread.\n" +
       "- A rate-limit error states how many seconds to wait; retrying sooner fails.",
     inputSchema: {
       subreddit: z.string().optional().describe("Subreddit name without the r/ prefix. Must exist exactly — use find_subreddits if unsure."),
@@ -254,11 +398,11 @@ export function registerTools(server) {
 
   server.registerTool("get_thread", {
     description:
-      "Fetch one post in full plus its comment tree, given a post id from search_posts. Comments are indented by reply " +
-      "depth. If the post has more comments than `max_comments`, you get a page of them rather than the top-voted ones — " +
-      "the archive cannot sort by score.",
+      "Fetch one post in full plus its comment tree, given a post id from search_posts or a Reddit link (e.g. one found " +
+      "by web search). Comments are indented by reply depth. If the post has more comments than `max_comments`, you get " +
+      "a page of them rather than the top-voted ones — the archive cannot sort by score.",
     inputSchema: {
-      post_id: z.string().min(1).describe("Reddit post id, e.g. 1wbgdch. The bare id, with or without the t3_ prefix."),
+      post_id: z.string().min(1).describe("Reddit post id (1wbgdch, with or without t3_) or a link containing /comments/<id>/."),
       max_comments: z.number().int().min(1).max(100).default(60).describe("Comments to fetch, 1-100."),
       max_chars: z.number().int().min(500).max(40000).default(12000).describe("Character budget for the rendered comment tree."),
       sort: z.enum(["asc", "desc"]).default("asc").describe("asc = original conversation order (default), desc = newest replies first."),
@@ -271,7 +415,8 @@ export function registerTools(server) {
       "Fetch comments chronologically from a subreddit or a user. Set at least one of `subreddit` or `author`.\n\n" +
       "NOTE: the archive has no comment text search — there is no `query` here, unlike search_posts. This tool is for " +
       "reading a user's comment history or sampling a subreddit's recent discussion, not for finding comments that " +
-      "mention a term. To find discussion of a topic, use search_posts and then get_thread.",
+      "mention a term. To find discussion of a topic, use search_posts and then get_thread. Without `after`, it reaches " +
+      "back 3 years, walking month-sized windows like search_posts.",
     inputSchema: {
       subreddit: z.string().optional().describe("Subreddit name without the r/ prefix."),
       author: z.string().optional().describe("Reddit username without the u/ prefix."),

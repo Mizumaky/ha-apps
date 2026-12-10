@@ -56,8 +56,10 @@ function send(res, status, body, type = "text/plain") {
 
 function newServer() {
   const server = new McpServer(
-    { name: "Reddit (Arctic Shift archive)", version: "2.0.0" },
-    { instructions: "Read-only access to an archive of Reddit posts and comments (Arctic Shift). Results are chronological, not ranked." },
+    { name: "Reddit (Arctic Shift archive)", version: "2.1.0" },
+    { instructions: "Read-only access to an archive of Reddit posts and comments (Arctic Shift). Results are chronological, not ranked. " +
+        "To find discussions across all of Reddit or by relevance, use web search (site:reddit.com) and pass the links to get_thread. " +
+        "Use search_posts to sweep one subreddit or author; it reaches back 3 years by default and handles archive timeouts itself." },
   );
   registerTools(server);
   return server;

@@ -3,9 +3,13 @@
 // Upstream behaviour this relies on (verified 2026-10-16 from a home IP):
 // - Every response carries x-ratelimit-reset (seconds) and x-ratelimit-reset-at
 //   (epoch ms); the window is one minute. No "remaining" header exists.
-// - 429 = rate limited. 422 {"error":"Timeout. Maybe slow down a bit"} = the text
-//   search gave up. On some subreddits the 422 comes back in ~0.3 s every time,
-//   so retrying a query search is pointless; search_posts falls back instead.
+// - 429 = rate limited. 422 {"error":"Timeout. Maybe slow down a bit"} = the query
+//   gave up. On some subreddits the 422 comes back in ~0.3 s every time, so retrying
+//   the same request is pointless.
+// - Re-checked 2026-12-10 on r/Stepmania: the 422 also hits plain listings (no text
+//   query) whose date range is open on one side or spans many months, while a closed
+//   one-month window answered every time. tools.js therefore always asks in closed
+//   windows (see walkWindows) instead of sending open ranges.
 // - Unknown parameters return 400 (no cache-busting params allowed).
 
 export const ARCTIC_BASE = (process.env.ARCTIC_BASE || "https://arctic-shift.photon-reddit.com/api").replace(/\/$/, "");
@@ -88,8 +92,8 @@ export function arcticGet(path, params, { retryOn422 = 2 } = {}) {
       if (r.status === 422) {
         if (n422 < retryOn422) { n422++; await sleep(jitter(1500 * n422)); continue; }
         throw new UpstreamError("search_timeout",
-          "Arctic Shift gave up on this request (HTTP 422 \"Timeout\"). This is not a rate limit. " +
-          "Narrow the time window with after/before, or retry once later.");
+          "Arctic Shift timed out on this request (HTTP 422 \"Timeout\"). This is not a rate limit, " +
+          "and repeating the same request rarely helps.");
       }
       if (r.status >= 400 && r.status < 500) {
         const msg = r.body?.error || r.text.slice(0, 300);
