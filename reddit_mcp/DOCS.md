@@ -14,15 +14,23 @@ Keep a WAF rule in front of it that allows only Anthropic's outbound range.
 
 ## How searching works
 
-The archive times out on long or open-ended date ranges, so `search_posts` and
-`get_comments` always ask it in closed, month-sized windows, newest first. Without
-`after` they reach back 3 years. Where the archive's text search times out, the
-window is read post by post and matched locally; a window that still times out is
-halved down to 2 days, then skipped and listed in the result. A call stops after
-about 35 seconds and returns a `before`/`after` value to continue from.
+The archive's own keyword search times out on most subreddits and cannot rank, so
+`search_posts` searches a local copy instead. The first time a subreddit is searched,
+the app starts copying its posts (titles, start of the body, scores, comment counts)
+into `/data/reddit.sqlite`, newest first, back 3 years, and keeps it topped up hourly
+while it is in use. A small subreddit is complete within seconds; a very busy one
+(about 100 posts a day) takes roughly half an hour, done once in the background.
+Copying pauses whenever a session is asking the archive something.
 
-For searching all of Reddit or by relevance, use web search and pass the links
-to `get_thread`, which accepts Reddit links as well as post ids.
+Searches then run locally: whole words with plural forms, "phrases", OR and -exclude,
+across up to 5 subreddits at once, ranked by relevance and comment count, in
+milliseconds. Each result says how far back the copy of each subreddit reaches.
+
+Expect a few hundred MB on disk for a few busy subreddits. Deleting the file resets
+the copy; it is rebuilt as subreddits are searched again.
+
+`get_thread`, `get_comments` and `find_subreddits` ask the archive directly.
+Web search does not reach Reddit, so sessions should use these tools for it.
 
 ## Logs
 

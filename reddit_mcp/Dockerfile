@@ -5,4 +5,5 @@ COPY app/package.json app/package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY app/*.js app/*.mjs ./
 ENV PORT=8099
-CMD ["node", "server.js"]
+# --no-warnings hides the "SQLite is experimental" notice from node:sqlite.
+CMD ["node", "--no-warnings", "server.js"]

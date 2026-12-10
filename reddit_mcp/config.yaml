@@ -1,5 +1,5 @@
 name: Reddit MCP
-version: "2.1.0"
+version: "3.0.0"
 slug: reddit_mcp
 description: Read-only Reddit archive (Arctic Shift) as an MCP server for Claude.
 url: https://github.com/Mizumaky/ha-apps/tree/main/reddit_mcp
@@ -9,6 +9,10 @@ arch:
 startup: application
 boot: auto
 init: true
+# The local search copy (db.js) can grow to a few hundred MB and rebuilds itself,
+# so keep it out of Home Assistant backups.
+backup_exclude:
+  - "reddit.sqlite*"
 # No `ports`: the server is not exposed on your LAN. The Cloudflared app reaches it
 # over Home Assistant's internal network by the hostname shown on this app's Info page.
 options:

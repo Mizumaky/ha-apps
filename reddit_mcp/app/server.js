@@ -10,6 +10,8 @@ import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { registerTools } from "./tools.js";
+import { openDb } from "./db.js";
+import { runIngest } from "./ingest.js";
 
 // Home Assistant writes the app's options to /data/options.json. Env vars are for local testing.
 function loadOptions() {
@@ -56,10 +58,13 @@ function send(res, status, body, type = "text/plain") {
 
 function newServer() {
   const server = new McpServer(
-    { name: "Reddit (Arctic Shift archive)", version: "2.1.0" },
-    { instructions: "Read-only access to an archive of Reddit posts and comments (Arctic Shift). Results are chronological, not ranked. " +
-        "To find discussions across all of Reddit or by relevance, use web search (site:reddit.com) and pass the links to get_thread. " +
-        "Use search_posts to sweep one subreddit or author; it reaches back 3 years by default and handles archive timeouts itself." },
+    { name: "Reddit (Arctic Shift archive)", version: "3.0.0" },
+    { instructions:
+        "Reddit posts and comments from the Arctic Shift archive. Web search does not reach Reddit, so use these tools for it.\n" +
+        "Typical flow: find_subreddits (a few name stems) -> search_posts on the 1-3 best subreddits in ONE call " +
+        "(rank=comments to find the main threads on a topic) -> get_thread on the 2-4 most promising posts.\n" +
+        "search_posts runs on a local copy and is fast; a subreddit searched for the first time starts copying then, " +
+        "and the result says how far back the copy reaches." },
   );
   registerTools(server);
   return server;
@@ -102,5 +107,7 @@ const httpServer = http.createServer(async (req, res) => {
   console.log(`${new Date().toISOString()} POST mcp ${what} ${res.statusCode} ${Date.now() - started}ms`);
 });
 
+openDb();
+runIngest(); // runs forever in the background
 httpServer.listen(PORT, "0.0.0.0", () => console.log(`Reddit MCP listening on :${PORT} (path hidden)`));
 for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => httpServer.close(() => process.exit(0)));

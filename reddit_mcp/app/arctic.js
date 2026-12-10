@@ -1,19 +1,18 @@
 // Arctic Shift API client: rate-limit aware fetching and date parsing.
 //
-// Upstream behaviour this relies on (verified 2026-10-16 from a home IP):
-// - Every response carries x-ratelimit-reset (seconds) and x-ratelimit-reset-at
-//   (epoch ms); the window is one minute. No "remaining" header exists.
-// - 429 = rate limited. 422 {"error":"Timeout. Maybe slow down a bit"} = the query
-//   gave up. On some subreddits the 422 comes back in ~0.3 s every time, so retrying
-//   the same request is pointless.
-// - Re-checked 2026-12-10 on r/Stepmania: the 422 also hits plain listings (no text
-//   query) whose date range is open on one side or spans many months, while a closed
-//   one-month window answered every time. tools.js therefore always asks in closed
-//   windows (see walkWindows) instead of sending open ranges.
-// - Unknown parameters return 400 (no cache-busting params allowed).
+// Upstream behaviour this relies on:
+// - Every response carries x-ratelimit-reset (seconds); the window is one minute.
+//   429 = rate limited. (verified 2026-10-16)
+// - 422 {"error":"Timeout. Maybe slow down a bit"} = the archive gave up. Keyword
+//   search (`query`) gets it on most subreddits; plain listings get it on open-ended
+//   or long date ranges, and sometimes even on a one-day window of a busy subreddit.
+//   Closed windows of up to a month mostly work, 100 posts per request; limit=auto
+//   also returned 100. (checked 2026-12-10) This is why ingest.js copies listings and
+//   search happens locally (db.js).
+// - Unknown parameters return 400.
 
 export const ARCTIC_BASE = (process.env.ARCTIC_BASE || "https://arctic-shift.photon-reddit.com/api").replace(/\/$/, "");
-const USER_AGENT = "reddit-mcp-ha/2.0 (personal research tool)";
+const USER_AGENT = "reddit-mcp-ha/3.0 (personal research tool)";
 const REQUEST_TIMEOUT_MS = 25_000;
 const MIN_SPACING_MS = 150; // never fire upstream calls back to back
 const MAX_WAIT_FOR_RESET_S = 20; // wait out a 429 only if the reset is this close
@@ -31,15 +30,26 @@ const jitter = (ms) => ms + Math.floor(Math.random() * 400);
 
 // One request at a time, spaced out. A single user on a Pi does not need
 // parallelism, and serialising makes rate-limit handling predictable.
+// Live requests from a session count as `pending`; the background copier waits
+// for them (waitForIdle) so a session never queues behind it for long.
 let queue = Promise.resolve();
 let lastCallAt = 0;
 let blockedUntil = 0; // set after a 429; calls before this time fail fast
+let pending = 0;
 
-function serial(fn) {
+function serial(fn, live) {
+  if (live) pending++;
   const run = queue.then(fn, fn);
   queue = run.catch(() => {});
-  return run;
+  return live ? run.finally(() => { pending--; }) : run;
 }
+
+export async function waitForIdle() {
+  while (pending > 0) await sleep(250);
+}
+
+/** Seconds until a 429 block lifts, or 0. */
+export const blockedFor = () => Math.max(0, Math.ceil((blockedUntil - Date.now()) / 1000));
 
 async function rawGet(path, params) {
   const url = new URL(ARCTIC_BASE + path);
@@ -70,9 +80,10 @@ async function rawGet(path, params) {
  * GET an Arctic Shift endpoint and return its `data`.
  * @param {string} path e.g. "/posts/search"
  * @param {object} params query parameters; undefined values are dropped
- * @param {{retryOn422?: number}} opts how many times to retry a 422 (default 2)
+ * @param {{retryOn422?: number, live?: boolean}} opts retries for a 422 (default 2);
+ *   live=false marks background work, which yields to live requests.
  */
-export function arcticGet(path, params, { retryOn422 = 2 } = {}) {
+export function arcticGet(path, params, { retryOn422 = 2, live = true } = {}) {
   return serial(async () => {
     if (Date.now() < blockedUntil) {
       const s = Math.ceil((blockedUntil - Date.now()) / 1000);
@@ -104,7 +115,7 @@ export function arcticGet(path, params, { retryOn422 = 2 } = {}) {
       throw new UpstreamError("unavailable",
         `Arctic Shift is unreachable or failing (${r.status ? "HTTP " + r.status : r.text}). Try again in a few minutes.`);
     }
-  });
+  }, live);
 }
 
 function rateLimitMessage(s) {
